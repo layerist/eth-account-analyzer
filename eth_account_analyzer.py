@@ -15,6 +15,8 @@ Highlights:
 - machine-readable JSON with partial/error metadata and request metrics
 - interruptible retry sleeps and deterministic HTTP session cleanup
 - transport-failure session recycling to avoid poisoned pooled connections
+- shared rate-limit cooldown and retained partial pages on API failure
+- API-key-safe diagnostics and exact bounded EVM integer arithmetic
 
 Requires:
     pip install requests tabulate
@@ -32,15 +34,16 @@ import os
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -48,15 +51,17 @@ from tabulate import tabulate
 
 
 APP_NAME = "etherscan-wallet-analyzer"
-APP_VERSION = "6.1"
+APP_VERSION = "6.2"
 DEFAULT_BASE_URL = "https://api.etherscan.io/v2/api"
-CACHE_SCHEMA_VERSION = 7
+CACHE_SCHEMA_VERSION = 8
 LOG = logging.getLogger("etherscan_wallet")
 T = TypeVar("T")
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 ZERO = Decimal("0")
 WEI = Decimal(10) ** 18
 MAX_RETRY_DELAY = 60.0
+MAX_UINT256 = 2**256 - 1
+DECIMAL_PRECISION = 180
 
 
 class EtherscanError(RuntimeError):
@@ -68,9 +73,10 @@ class ValidationError(ValueError):
 
 
 class RetryableError(RuntimeError):
-    def __init__(self, message: str, retry_after: Optional[float] = None) -> None:
+    def __init__(self, message: str, retry_after: Optional[float] = None, *, throttled: bool = False) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.throttled = throttled
 
 
 @dataclass(frozen=True)
@@ -119,11 +125,7 @@ class TaskResult:
 
 
 class RateLimiter:
-    """Thread-safe fixed-interval limiter using slot reservation.
-
-    The lock protects only scheduling; sleeping happens outside the lock so a slow
-    thread does not block every other caller from reserving its next slot.
-    """
+    """Pace actual admissions and share server cooldowns across workers."""
 
     def __init__(self, calls_per_second: float) -> None:
         if not math.isfinite(calls_per_second) or calls_per_second <= 0:
@@ -134,19 +136,21 @@ class RateLimiter:
         self._next_allowed = 0.0
         self._lock = threading.Lock()
 
-    def wait(self, stop_event: Optional[threading.Event] = None) -> None:
+    def defer(self, delay: float) -> None:
+        """Prevent other workers from immediately retrying a throttled API."""
         with self._lock:
-            now = time.monotonic()
-            slot = max(now, self._next_allowed)
-            self._next_allowed = slot + self._interval
-        # Sleep in bounded chunks so even extreme rates remain interruptible and
-        # do not overflow the platform's sleep/condition timeout representation.
+            self._next_allowed = max(self._next_allowed, time.monotonic() + delay)
+
+    def wait(self, stop_event: Optional[threading.Event] = None) -> None:
         while True:
             if stop_event is not None and stop_event.is_set():
                 raise KeyboardInterrupt
-            remaining = slot - time.monotonic()
-            if remaining <= 0:
-                return
+            with self._lock:
+                now = time.monotonic()
+                remaining = self._next_allowed - now
+                if remaining <= 0:
+                    self._next_allowed = now + self._interval
+                    return
             delay = min(remaining, MAX_RETRY_DELAY)
             if stop_event is None:
                 time.sleep(delay)
@@ -155,7 +159,7 @@ class RateLimiter:
 
 
 class AtomicJsonCache:
-    """Small durable JSON cache. Corrupt entries are discarded safely."""
+    """Small durable JSON cache. Invalid entries are ignored and replaced on write."""
 
     def __init__(self, directory: Path, ttl: int, disabled: bool = False) -> None:
         self.directory = directory
@@ -172,13 +176,10 @@ class AtomicJsonCache:
             return None
         path = self._path(key)
         try:
-            if not path.is_file():
-                return None
             envelope = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(envelope, dict):
                 raise ValueError("cache envelope is not an object")
             if envelope.get("schema") != CACHE_SCHEMA_VERSION:
-                path.unlink(missing_ok=True)
                 return None
             created_at = float(envelope.get("created_at", -1))
             if created_at < 0 or not (created_at < float("inf")):
@@ -186,24 +187,20 @@ class AtomicJsonCache:
             age = time.time() - created_at
             # Reject future-dated entries: a clock correction must not make them immortal.
             if age < -60.0 or age > self.ttl:
-                path.unlink(missing_ok=True)
                 return None
             return envelope.get("value")
         except FileNotFoundError:
             return None
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             LOG.debug("Ignoring unreadable cache file %s: %s", path, exc)
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            # Do not unlink: another process may have replaced the file since reading it.
             return None
 
     def put(self, key: Mapping[str, Any], value: Any) -> None:
         if self.disabled or self.ttl <= 0:
             return
         path = self._path(key)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp: Optional[Path] = None
         envelope = {
             "schema": CACHE_SCHEMA_VERSION,
             "created_at": time.time(),
@@ -212,7 +209,9 @@ class AtomicJsonCache:
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            with open(tmp, "wb") as fh:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=self.directory, prefix=f".{path.name}.",
+                                             suffix=".tmp", delete=False) as fh:
+                tmp = Path(fh.name)
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -220,10 +219,12 @@ class AtomicJsonCache:
             fsync_directory(self.directory)
         except (OSError, TypeError, ValueError) as exc:
             LOG.debug("Cache write failed for %s: %s", path, exc)
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 class EtherscanClient:
@@ -242,6 +243,7 @@ class EtherscanClient:
         self._cache_hits = 0
         self._cache_misses = 0
         self.transactions_truncated = False
+        self.transactions_error: Optional[str] = None
 
     def _session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
@@ -262,6 +264,7 @@ class EtherscanClient:
         with self._sessions_lock:
             sessions = list(self._sessions)
             self._sessions.clear()
+        self._local.session = None
         for session in sessions:
             try:
                 session.close()
@@ -298,7 +301,7 @@ class EtherscanClient:
             **params,
             "apikey": self.api_key,
         }
-        last_error: Optional[BaseException] = None
+        last_error: Optional[str] = None
 
         for attempt in range(self.settings.retries + 1):
             if self.stop_event.is_set():
@@ -311,44 +314,58 @@ class EtherscanClient:
                     self.settings.base_url,
                     params=query,
                     timeout=(self.settings.connect_timeout, self.settings.timeout),
+                    allow_redirects=False,
                 )
 
                 if response.status_code in (408, 425, 429) or 500 <= response.status_code <= 599:
                     raise RetryableError(
                         f"HTTP {response.status_code}",
                         retry_after=parse_retry_after(response.headers.get("Retry-After")),
+                        throttled=response.status_code == 429,
                     )
 
+                if 300 <= response.status_code < 400:
+                    raise EtherscanError(f"HTTP redirect for {module}/{action}; configure the final API URL")
                 response.raise_for_status()
                 payload = decode_json_response(response)
                 status = str(payload.get("status", ""))
                 message = str(payload.get("message", ""))
                 result = payload.get("result")
-                combined = f"{message} {result}".lower()
-
-                if module == "account" and action == "txlist" and is_no_records(message, result):
-                    return []
-                if is_retryable_api_error(combined):
-                    raise RetryableError(str(result or message or "temporary API error"))
-                if status == "0":
-                    detail = result if result not in (None, "") else message
-                    raise EtherscanError(f"Etherscan {module}/{action}: {detail}")
+                # Scan error strings only, never successful transaction payloads.
+                combined = f"{message} {result if isinstance(result, str) else ''}".lower()
+                if status != "1":
+                    if is_retryable_api_error(combined):
+                        raise RetryableError(
+                            str(result or message or "temporary API error"),
+                            retry_after=parse_retry_after(response.headers.get("Retry-After")),
+                            throttled="rate limit" in combined or "too many requests" in combined,
+                        )
+                    if module == "account" and action == "txlist" and is_no_records(message, result):
+                        return []
+                    if status != "":
+                        detail = result if result not in (None, "") else message
+                        raise EtherscanError(f"Etherscan {module}/{action}: {detail}")
                 if "result" not in payload:
                     raise EtherscanError(f"Etherscan {module}/{action}: missing result")
                 return result
 
             except RetryableError as exc:
-                last_error = exc
+                last_error = self._redact(exc)
                 delay = exc.retry_after if exc.retry_after is not None else backoff(attempt)
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                last_error = exc
+                if exc.throttled or exc.retry_after is not None:
+                    self.limiter.defer(delay)
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.ContentDecodingError) as exc:
+                last_error = self._redact(exc)
                 delay = backoff(attempt)
                 # A connection that just failed is cheap to replace and may contain bad pooled state.
                 self._discard_thread_session()
             except requests.HTTPError as exc:
                 status = exc.response.status_code if exc.response is not None else "unknown"
                 preview = response_preview(exc.response)
-                raise EtherscanError(f"HTTP {status} for {module}/{action}: {preview}") from exc
+                raise EtherscanError(self._redact(f"HTTP {status} for {module}/{action}: {preview}")) from None
+            except (EtherscanError, requests.RequestException) as exc:
+                raise EtherscanError(self._redact(exc)) from None
             finally:
                 if response is not None:
                     response.close()
@@ -365,6 +382,14 @@ class EtherscanClient:
             f"Etherscan {module}/{action} failed after {self.settings.retries + 1} attempts: {last_error}"
         )
 
+    def _redact(self, value: Any) -> str:
+        text = str(value)
+        if self.api_key:
+            for secret in sorted({self.api_key, quote(self.api_key, safe=""), quote_plus(self.api_key)},
+                                 key=len, reverse=True):
+                text = text.replace(secret, "[REDACTED]")
+        return text
+
     def _discard_thread_session(self) -> None:
         session = getattr(self._local, "session", None)
         if session is None:
@@ -380,19 +405,25 @@ class EtherscanClient:
     def balance(self, address: str) -> Decimal:
         # A malformed balance response must never silently become a zero balance.
         result = self.request(module="account", action="balance", address=address, tag="latest")
-        amount = parse_decimal(result, field="balance", required=True)
-        if amount < 0:
-            raise EtherscanError(f"Invalid negative balance: {result!r}")
-        return amount / WEI
+        amount = parse_uint256(result)
+        if amount is None:
+            raise EtherscanError("Invalid balance: expected a non-negative integer in wei")
+        return wei_to_native(amount)
 
     def eth_price(self) -> Optional[Decimal]:
         result = self.request(module="stats", action="ethprice")
         if not isinstance(result, dict):
             raise EtherscanError("ethprice returned a non-object result")
-        return parse_decimal(result.get("ethusd"), field="ethusd", required=True)
+        price = parse_decimal(result.get("ethusd"), field="ethusd", required=False)
+        if price is None or price <= 0 or not -100 <= price.adjusted() <= 100:
+            raise EtherscanError("Invalid ETH/USD price")
+        return price
 
     def transactions(self, address: str, count: int) -> list[dict[str, Any]]:
         self.transactions_truncated = False
+        self.transactions_error = None
+        if count < 0:
+            raise ValidationError("transaction count must be zero or greater")
         if count == 0:
             return []
 
@@ -420,49 +451,65 @@ class EtherscanClient:
         snapshot_endblock = 9999999999
 
         for page in range(1, self.settings.max_pages + 1):
-            result = self.request(
-                module="account",
-                action="txlist",
-                address=address,
-                startblock=0,
-                endblock=snapshot_endblock,
-                page=page,
-                offset=offset,
-                sort="desc",
-            )
-            if not isinstance(result, list):
-                raise EtherscanError("txlist returned a non-list result")
+            try:
+                result = self.request(
+                    module="account", action="txlist", address=address,
+                    startblock=0, endblock=snapshot_endblock, page=page,
+                    offset=offset, sort="desc",
+                )
+                if not isinstance(result, list):
+                    raise EtherscanError("txlist returned a non-list result")
+                if result and not any(isinstance(row, dict) and row for row in result):
+                    raise EtherscanError(f"txlist page {page} contained no usable rows")
+            except EtherscanError as exc:
+                if not collected:
+                    raise
+                self.transactions_truncated = True
+                self.transactions_error = f"Page {page}: {self._redact(exc)}"
+                break
             if not result:
                 break
 
-            valid_rows = 0
             page_blocks: list[int] = []
+            new_rows = 0
             for row in result:
-                if not isinstance(row, dict):
-                    LOG.debug("Skipping non-object txlist row on page %d", page)
+                if not isinstance(row, dict) or not row:
+                    self.transactions_truncated = True
+                    LOG.debug("Skipping unusable txlist row on page %d", page)
                     continue
-                valid_rows += 1
-                block = safe_int(row.get("blockNumber"), -1)
-                if block >= 0:
+                block = parse_uint256(row.get("blockNumber"))
+                if block is not None and block <= snapshot_endblock:
                     page_blocks.append(block)
+                elif block is not None and block > snapshot_endblock:
+                    self.transactions_truncated = True
+                    continue
+                else:
+                    self.transactions_truncated = True
                 tx_hash = str(row.get("hash") or "").lower()
+                if not transaction_numeric_fields_valid(row, address):
+                    self.transactions_truncated = True
+                if not tx_hash:
+                    self.transactions_truncated = True
                 dedupe_key = tx_hash or json.dumps(row, sort_keys=True, default=str)
                 if dedupe_key in seen:
+                    self.transactions_truncated = True
                     continue
                 seen.add(dedupe_key)
                 collected.append(row)
+                new_rows += 1
                 if len(collected) >= count:
                     break
 
             # Freeze subsequent page boundaries to the newest block observed on page 1.
-            # This prevents newly mined later blocks from pushing rows onto another page.
             if page == 1 and page_blocks:
                 snapshot_endblock = max(page_blocks)
 
             if len(collected) >= count:
                 break
-            if valid_rows == 0:
-                raise EtherscanError(f"txlist page {page} contained no usable rows")
+            if new_rows == 0:
+                self.transactions_truncated = True
+                LOG.warning("No new transactions on page %d; stopping pagination", page)
+                break
             if len(result) < offset:
                 break
         else:
@@ -474,7 +521,7 @@ class EtherscanClient:
                 )
 
         collected = collected[:count]
-        # Incomplete page-limited samples must not be mistaken for complete cache hits.
+        # Incomplete or inconsistent samples must not become complete cache hits.
         if not self.transactions_truncated:
             self.cache.put(cache_key, collected)
         return collected
@@ -484,7 +531,7 @@ def decode_json_response(response: requests.Response) -> dict[str, Any]:
     try:
         payload = response.json()
     except ValueError as exc:
-        raise EtherscanError(f"Invalid JSON response: {response_preview(response)!r}") from exc
+        raise RetryableError(f"Invalid JSON response: {response_preview(response)!r}") from exc
     if not isinstance(payload, dict):
         raise EtherscanError(f"Unexpected API response type: {type(payload).__name__}")
     return payload
@@ -549,7 +596,7 @@ def parse_retry_after(value: Optional[str]) -> Optional[float]:
 def is_retryable_api_error(text: str) -> bool:
     markers = (
         "rate limit",
-        "max rate limit",
+        "too many requests",
         "temporarily unavailable",
         "timeout",
         "server too busy",
@@ -560,7 +607,7 @@ def is_retryable_api_error(text: str) -> bool:
 
 
 def is_no_records(message: str, result: Any) -> bool:
-    text = f"{message} {result}".lower()
+    text = f"{message} {result if isinstance(result, str) else ''}".lower()
     return "no transactions found" in text or "no records found" in text
 
 
@@ -615,11 +662,13 @@ def validate_base_url(value: str) -> str:
     url = value.strip()
     try:
         parsed = urlsplit(url)
+        hostname = parsed.hostname
+        _ = parsed.port  # Validate malformed or out-of-range ports.
     except ValueError as exc:
         raise ValidationError(f"invalid base URL: {exc}") from exc
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not hostname:
         raise ValidationError("base URL must be an absolute http:// or https:// URL")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValidationError("base URL must not contain embedded credentials")
     if parsed.fragment:
         raise ValidationError("base URL must not contain a fragment")
@@ -659,11 +708,31 @@ def safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def parse_uint256(value: Any) -> Optional[int]:
+    """Accept only non-negative, base-10 EVM integers within uint256 range."""
+    if type(value) is int:
+        return value if 0 <= value <= MAX_UINT256 else None
+    if not isinstance(value, str) or not value or not value.isascii() or not value.isdecimal():
+        return None
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 78:
+        return None
+    number = int(digits)
+    return number if number <= MAX_UINT256 else None
+
+
 def wei_to_native(value: Any) -> Decimal:
-    return safe_decimal(value) / WEI
+    amount = parse_uint256(value)
+    if amount is None:
+        return ZERO
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PRECISION
+        return Decimal(amount) / WEI
 
 
 def decimal_text(value: Decimal) -> str:
+    if not value:
+        return "0"
     text = format(value, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
@@ -689,12 +758,28 @@ def transaction_status(tx: Mapping[str, Any]) -> str:
     return "ok"
 
 
+def paid_gas_price(tx: Mapping[str, Any]) -> Optional[int]:
+    # Prefer a valid effective price, including zero, over the fallback price.
+    gas_price = parse_uint256(tx.get("effectiveGasPrice"))
+    return gas_price if gas_price is not None else parse_uint256(tx.get("gasPrice"))
+
+
+def transaction_numeric_fields_valid(tx: Mapping[str, Any], address: str) -> bool:
+    if parse_uint256(tx.get("value")) is None:
+        return False
+    if str(tx.get("from") or "").lower() == address.lower():
+        return parse_uint256(tx.get("gasUsed")) is not None and paid_gas_price(tx) is not None
+    return True
+
+
 def transaction_fee_native(tx: Mapping[str, Any]) -> Decimal:
-    gas_used = safe_decimal(tx.get("gasUsed"))
-    # Etherscan txlist normally exposes the effective paid price in gasPrice.
-    # Prefer effectiveGasPrice if an Etherscan-compatible backend provides it.
-    gas_price = safe_decimal(tx.get("effectiveGasPrice") or tx.get("gasPrice"))
-    return (gas_used * gas_price) / WEI
+    gas_used = parse_uint256(tx.get("gasUsed"))
+    gas_price = paid_gas_price(tx)
+    if gas_used is None or gas_price is None:
+        return ZERO
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PRECISION
+        return Decimal(gas_used * gas_price) / WEI
 
 
 def normalize_transactions(rows: Iterable[Mapping[str, Any]], address: str) -> list[TxView]:
@@ -740,31 +825,33 @@ def normalize_transactions(rows: Iterable[Mapping[str, Any]], address: str) -> l
 
 
 def summarize(views: Iterable[TxView]) -> dict[str, Decimal | int]:
-    received = ZERO
-    sent = ZERO
-    fees = ZERO
-    failed = 0
-    successful = 0
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PRECISION
+        received = ZERO
+        sent = ZERO
+        fees = ZERO
+        failed = 0
+        successful = 0
 
-    for tx in views:
-        fees += tx.fee_native
-        if tx.status == "failed":
-            failed += 1
-            continue
-        successful += 1
-        if tx.direction == "in":
-            received += tx.value_native
-        elif tx.direction == "out":
-            sent += tx.value_native
+        for tx in views:
+            fees += tx.fee_native
+            if tx.status == "failed":
+                failed += 1
+                continue
+            successful += 1
+            if tx.direction == "in":
+                received += tx.value_native
+            elif tx.direction == "out":
+                sent += tx.value_native
 
-    return {
-        "received": received,
-        "sent": sent,
-        "fees": fees,
-        "failed": failed,
-        "successful": successful,
-        "net": received - sent - fees,
-    }
+        return {
+            "received": received,
+            "sent": sent,
+            "fees": fees,
+            "failed": failed,
+            "successful": successful,
+            "net": received - sent - fees,
+        }
 
 
 def run_parallel(
@@ -779,8 +866,10 @@ def run_parallel(
     pool = ThreadPoolExecutor(
         max_workers=min(max(1, workers), len(tasks)), thread_name_prefix="etherscan-api"
     )
-    futures = {pool.submit(func): name for name, func in tasks.items()}
+    futures = {}
     try:
+        for name, func in tasks.items():
+            futures[pool.submit(func)] = name
         for future in as_completed(futures):
             name = futures[future]
             try:
@@ -791,15 +880,14 @@ def run_parallel(
             except Exception as exc:
                 LOG.error("%s request failed: %s", name, exc)
                 results[name] = TaskResult(error=f"{type(exc).__name__}: {exc}")
-    except KeyboardInterrupt:
+    except BaseException:
         stop_event.set()
         for future in futures:
             future.cancel()
-        # Wait for in-flight tasks to stop before their HTTP sessions are closed.
-        pool.shutdown(wait=True, cancel_futures=True)
         raise
-    else:
-        pool.shutdown(wait=True)
+    finally:
+        # Wait for in-flight tasks before their HTTP sessions are closed.
+        pool.shutdown(wait=True, cancel_futures=True)
     return results
 
 
@@ -831,9 +919,9 @@ def render_text(
         f"Transactions:        {len(views)} "
         f"({summary['successful']} successful, {summary['failed']} failed)"
     )
-    print("\nNote: sample totals cover only displayed normal transactions.")
+    print("\nNote: sample totals cover only displayed normal transactions; fees exclude chain-specific extras.")
     if truncated:
-        print("WARNING: transaction sample is incomplete (maximum page limit reached).", file=sys.stderr)
+        print("WARNING: transaction sample may be incomplete (page limit, API failure or inconsistent rows).", file=sys.stderr)
     if errors:
         print("WARNING: partial result; one or more API tasks failed:", file=sys.stderr)
         for name, error in sorted(errors.items()):
@@ -872,8 +960,13 @@ def render_text(
                     "Hash",
                 ],
                 tablefmt="simple_grid",
+                disable_numparse=True,
             )
         )
+    elif "transactions" in errors:
+        print("Normal transaction data unavailable.")
+    elif truncated:
+        print("No usable normal transactions in the incomplete sample.")
     else:
         print("No normal transactions found.")
 
@@ -894,7 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("address", help="EVM address (0x + 40 hex characters)")
-    parser.add_argument("--apikey", default=os.getenv("ETHERSCAN_API_KEY"), help="Etherscan API key")
+    parser.add_argument("--apikey", default=argparse.SUPPRESS, help="Etherscan API key (or ETHERSCAN_API_KEY)")
     parser.add_argument(
         "--base-url",
         default=os.getenv("ETHERSCAN_BASE_URL", DEFAULT_BASE_URL),
@@ -939,7 +1032,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         datefmt="%H:%M:%S",
     )
 
-    if not args.apikey or not args.apikey.strip():
+    # urllib3 DEBUG messages include request URLs, which contain the API key.
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    api_key = getattr(args, "apikey", os.getenv("ETHERSCAN_API_KEY"))
+    if not api_key or not api_key.strip():
         parser.error("missing API key: use --apikey or ETHERSCAN_API_KEY")
 
     try:
@@ -968,7 +1064,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             no_cache=args.no_cache,
         )
         stop_event = threading.Event()
-        client = EtherscanClient(args.apikey.strip(), settings, stop_event=stop_event)
+        client = EtherscanClient(api_key.strip(), settings, stop_event=stop_event)
 
         tasks: dict[str, Callable[[], Any]] = {
             "balance": lambda: client.balance(address),
@@ -991,6 +1087,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         stats = summarize(views)
 
         errors = {key: item.error for key, item in result.items() if item.error is not None}
+        if client.transactions_error is not None:
+            errors["transactions"] = client.transactions_error
         metrics = client.metrics()
 
         if args.json:
@@ -1035,6 +1133,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         core_ok = (
             result.get("balance", TaskResult(error="missing")).ok
             and result.get("transactions", TaskResult(error="missing")).ok
+            and client.transactions_error is None
         )
         return 0 if core_ok else 2
 
