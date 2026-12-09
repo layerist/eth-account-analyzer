@@ -17,6 +17,10 @@ Highlights:
 - transport-failure session recycling to avoid poisoned pooled connections
 - shared rate-limit cooldown and retained partial pages on API failure
 - API-key-safe diagnostics and exact bounded EVM integer arithmetic
+- explicit unknown transaction status and nonzero exit on incomplete core data
+
+Exit codes: 0 = complete core data (price is optional), 2 = invalid input or
+incomplete core data, 130 = interrupted. Sample totals are not full wallet P&L.
 
 Requires:
     pip install requests tabulate
@@ -51,12 +55,13 @@ from tabulate import tabulate
 
 
 APP_NAME = "etherscan-wallet-analyzer"
-APP_VERSION = "6.2"
+APP_VERSION = "6.3"
 DEFAULT_BASE_URL = "https://api.etherscan.io/v2/api"
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 LOG = logging.getLogger("etherscan_wallet")
 T = TypeVar("T")
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 ZERO = Decimal("0")
 WEI = Decimal(10) ** 18
 MAX_RETRY_DELAY = 60.0
@@ -182,7 +187,7 @@ class AtomicJsonCache:
             if envelope.get("schema") != CACHE_SCHEMA_VERSION:
                 return None
             created_at = float(envelope.get("created_at", -1))
-            if created_at < 0 or not (created_at < float("inf")):
+            if created_at < 0 or not math.isfinite(created_at):
                 raise ValueError("invalid cache timestamp")
             age = time.time() - created_at
             # Reject future-dated entries: a clock correction must not make them immortal.
@@ -191,7 +196,7 @@ class AtomicJsonCache:
             return envelope.get("value")
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, TypeError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             LOG.debug("Ignoring unreadable cache file %s: %s", path, exc)
             # Do not unlink: another process may have replaced the file since reading it.
             return None
@@ -208,7 +213,7 @@ class AtomicJsonCache:
         }
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             with tempfile.NamedTemporaryFile(mode="wb", dir=self.directory, prefix=f".{path.name}.",
                                              suffix=".tmp", delete=False) as fh:
                 tmp = Path(fh.name)
@@ -217,7 +222,7 @@ class AtomicJsonCache:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
             fsync_directory(self.directory)
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
             LOG.debug("Cache write failed for %s: %s", path, exc)
         finally:
             if tmp is not None:
@@ -327,7 +332,7 @@ class EtherscanClient:
                 if 300 <= response.status_code < 400:
                     raise EtherscanError(f"HTTP redirect for {module}/{action}; configure the final API URL")
                 response.raise_for_status()
-                payload = decode_json_response(response)
+                payload = decode_json_response(response, redact=self._redact)
                 status = str(payload.get("status", ""))
                 message = str(payload.get("message", ""))
                 result = payload.get("result")
@@ -340,11 +345,13 @@ class EtherscanClient:
                             retry_after=parse_retry_after(response.headers.get("Retry-After")),
                             throttled="rate limit" in combined or "too many requests" in combined,
                         )
-                    if module == "account" and action == "txlist" and is_no_records(message, result):
+                    if (status == "0" and module == "account" and action == "txlist"
+                            and is_no_records(message, result)):
                         return []
-                    if status != "":
-                        detail = result if result not in (None, "") else message
-                        raise EtherscanError(f"Etherscan {module}/{action}: {detail}")
+                    detail = result if result not in (None, "") else message
+                    if status != "0":
+                        raise EtherscanError(f"Etherscan {module}/{action}: invalid or missing status {status!r}: {detail}")
+                    raise EtherscanError(f"Etherscan {module}/{action}: {detail}")
                 if "result" not in payload:
                     raise EtherscanError(f"Etherscan {module}/{action}: missing result")
                 return result
@@ -362,7 +369,7 @@ class EtherscanClient:
                 self._discard_thread_session()
             except requests.HTTPError as exc:
                 status = exc.response.status_code if exc.response is not None else "unknown"
-                preview = response_preview(exc.response)
+                preview = response_preview(exc.response, redact=self._redact)
                 raise EtherscanError(self._redact(f"HTTP {status} for {module}/{action}: {preview}")) from None
             except (EtherscanError, requests.RequestException) as exc:
                 raise EtherscanError(self._redact(exc)) from None
@@ -437,14 +444,15 @@ class EtherscanClient:
             "page_size": self.settings.page_size,
         }
         cached = self.cache.get(cache_key)
-        if isinstance(cached, list) and all(isinstance(row, dict) for row in cached):
+        if valid_cached_transactions(cached, address, count):
             self._note_cache(True)
             LOG.debug("Transaction cache hit (%d rows)", len(cached))
-            return cached[:count]
+            return cached
         self._note_cache(False)
 
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
+        previous_block: Optional[int] = None
         # Keep offset fixed across pages. Changing it between pages would skip rows.
         offset = min(self.settings.page_size, max(1, count), 10000)
         # Etherscan's documented high endblock sentinel also accommodates fast chains.
@@ -462,9 +470,9 @@ class EtherscanClient:
                 if result and not any(isinstance(row, dict) and row for row in result):
                     raise EtherscanError(f"txlist page {page} contained no usable rows")
             except EtherscanError as exc:
+                self.transactions_truncated = True
                 if not collected:
                     raise
-                self.transactions_truncated = True
                 self.transactions_error = f"Page {page}: {self._redact(exc)}"
                 break
             if not result:
@@ -480,15 +488,16 @@ class EtherscanClient:
                 block = parse_uint256(row.get("blockNumber"))
                 if block is not None and block <= snapshot_endblock:
                     page_blocks.append(block)
+                    if previous_block is not None and block > previous_block:
+                        self.transactions_truncated = True
+                    previous_block = block
                 elif block is not None and block > snapshot_endblock:
                     self.transactions_truncated = True
                     continue
                 else:
                     self.transactions_truncated = True
                 tx_hash = str(row.get("hash") or "").lower()
-                if not transaction_numeric_fields_valid(row, address):
-                    self.transactions_truncated = True
-                if not tx_hash:
+                if not transaction_row_valid(row, address):
                     self.transactions_truncated = True
                 dedupe_key = tx_hash or json.dumps(row, sort_keys=True, default=str)
                 if dedupe_key in seen:
@@ -527,20 +536,26 @@ class EtherscanClient:
         return collected
 
 
-def decode_json_response(response: requests.Response) -> dict[str, Any]:
+def decode_json_response(
+    response: requests.Response, *, redact: Callable[[Any], str] = str,
+) -> dict[str, Any]:
     try:
         payload = response.json()
-    except ValueError as exc:
-        raise RetryableError(f"Invalid JSON response: {response_preview(response)!r}") from exc
+    except (ValueError, RecursionError):
+        raise RetryableError(f"Invalid JSON response: {response_preview(response, redact=redact)!r}") from None
     if not isinstance(payload, dict):
         raise EtherscanError(f"Unexpected API response type: {type(payload).__name__}")
     return payload
 
 
-def response_preview(response: Optional[requests.Response], limit: int = 240) -> str:
+def response_preview(
+    response: Optional[requests.Response], limit: int = 240, *,
+    redact: Callable[[Any], str] = str,
+) -> str:
     if response is None:
         return "no response body"
-    return response.text[:limit].replace("\r", " ").replace("\n", " ").strip() or "empty body"
+    # Redact before slicing: a key crossing the preview boundary must not leak.
+    return redact(response.text)[:limit].replace("\r", " ").replace("\n", " ").strip() or "empty body"
 
 
 def fsync_directory(directory: Path) -> None:
@@ -608,7 +623,9 @@ def is_retryable_api_error(text: str) -> bool:
 
 def is_no_records(message: str, result: Any) -> bool:
     text = f"{message} {result if isinstance(result, str) else ''}".lower()
-    return "no transactions found" in text or "no records found" in text
+    return (result is None or isinstance(result, str) or result == []) and (
+        "no transactions found" in text or "no records found" in text
+    )
 
 
 def validate_address(value: str) -> str:
@@ -740,8 +757,11 @@ def decimal_text(value: Decimal) -> str:
 
 
 def utc_timestamp(value: Any) -> str:
+    timestamp = parse_uint256(value)
+    if timestamp is None:
+        return "N/A"
     try:
-        return datetime.fromtimestamp(int(value), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     except (TypeError, ValueError, OSError, OverflowError):
         return "N/A"
 
@@ -753,9 +773,14 @@ def short_address(value: str) -> str:
 
 
 def transaction_status(tx: Mapping[str, Any]) -> str:
-    if str(tx.get("isError", "0")) == "1" or str(tx.get("txreceipt_status", "1")) == "0":
+    is_error = str(tx.get("isError") if tx.get("isError") is not None else "")
+    receipt_status = str(tx.get("txreceipt_status") if tx.get("txreceipt_status") is not None else "")
+    # Pre-Byzantium transactions may have no receipt status; isError remains usable.
+    if is_error == "1" or receipt_status == "0":
         return "failed"
-    return "ok"
+    if is_error not in {"", "0"} or receipt_status not in {"", "1"}:
+        return "unknown"
+    return "ok" if is_error == "0" or receipt_status == "1" else "unknown"
 
 
 def paid_gas_price(tx: Mapping[str, Any]) -> Optional[int]:
@@ -769,6 +794,44 @@ def transaction_numeric_fields_valid(tx: Mapping[str, Any], address: str) -> boo
         return False
     if str(tx.get("from") or "").lower() == address.lower():
         return parse_uint256(tx.get("gasUsed")) is not None and paid_gas_price(tx) is not None
+    return True
+
+
+def transaction_recipient(tx: Mapping[str, Any]) -> str:
+    # Contract creation transactions have an empty `to` and a separate address.
+    return str(tx.get("to") or tx.get("contractAddress") or "").lower()
+
+
+def transaction_row_valid(tx: Mapping[str, Any], address: str) -> bool:
+    sender = str(tx.get("from") or "").lower()
+    recipient = transaction_recipient(tx)
+    return (
+        HASH_RE.fullmatch(str(tx.get("hash") or "")) is not None
+        and ADDRESS_RE.fullmatch(sender) is not None
+        and (not recipient or ADDRESS_RE.fullmatch(recipient) is not None)
+        and address.lower() in (sender, recipient)
+        and parse_uint256(tx.get("blockNumber")) is not None
+        and parse_uint256(tx.get("nonce")) is not None
+        and utc_timestamp(tx.get("timeStamp")) != "N/A"
+        and transaction_status(tx) != "unknown"
+        and transaction_numeric_fields_valid(tx, address)
+    )
+
+
+def valid_cached_transactions(rows: Any, address: str, count: int) -> bool:
+    if not isinstance(rows, list) or len(rows) > count:
+        return False
+    seen: set[str] = set()
+    previous_block = 9999999999
+    for row in rows:
+        if not isinstance(row, dict) or not transaction_row_valid(row, address):
+            return False
+        block = parse_uint256(row["blockNumber"])
+        tx_hash = str(row["hash"]).lower()
+        if block is None or block > previous_block or tx_hash in seen:
+            return False
+        previous_block = block
+        seen.add(tx_hash)
     return True
 
 
@@ -787,7 +850,7 @@ def normalize_transactions(rows: Iterable[Mapping[str, Any]], address: str) -> l
     address = address.lower()
     for tx in rows:
         sender = str(tx.get("from") or "").lower()
-        recipient = str(tx.get("to") or "").lower()
+        recipient = transaction_recipient(tx)
 
         if sender == address and recipient == address:
             direction = "self"
@@ -816,8 +879,8 @@ def normalize_transactions(rows: Iterable[Mapping[str, Any]], address: str) -> l
                 value_native=wei_to_native(tx.get("value")),
                 fee_native=transaction_fee_native(tx) if sender == address else ZERO,
                 status=transaction_status(tx),
-                block_number=safe_int(tx.get("blockNumber")),
-                nonce=safe_int(tx.get("nonce")),
+                block_number=parse_uint256(tx.get("blockNumber")) or 0,
+                nonce=parse_uint256(tx.get("nonce")) or 0,
                 method_id=method_id,
             )
         )
@@ -832,11 +895,15 @@ def summarize(views: Iterable[TxView]) -> dict[str, Decimal | int]:
         fees = ZERO
         failed = 0
         successful = 0
+        unknown = 0
 
         for tx in views:
             fees += tx.fee_native
             if tx.status == "failed":
                 failed += 1
+                continue
+            if tx.status != "ok":
+                unknown += 1
                 continue
             successful += 1
             if tx.direction == "in":
@@ -850,6 +917,7 @@ def summarize(views: Iterable[TxView]) -> dict[str, Decimal | int]:
             "fees": fees,
             "failed": failed,
             "successful": successful,
+            "unknown": unknown,
             "net": received - sent - fees,
         }
 
@@ -903,6 +971,7 @@ def render_text(
     errors: Mapping[str, str],
     metrics: Mapping[str, int],
     truncated: bool = False,
+    requested_count: Optional[int] = None,
 ) -> None:
     unit = native_symbol.upper()
     print(f"\n{APP_NAME.upper()} REPORT")
@@ -917,9 +986,12 @@ def render_text(
     print(f"Sample net movement: {format_native(summary['net'], unit)}")
     print(
         f"Transactions:        {len(views)} "
-        f"({summary['successful']} successful, {summary['failed']} failed)"
+        f"({summary['successful']} successful, {summary['failed']} failed"
+        + (f", {summary['unknown']} unknown" if summary.get("unknown") else "") + ")"
     )
     print("\nNote: sample totals cover only displayed normal transactions; fees exclude chain-specific extras.")
+    if summary.get("unknown"):
+        print("Values of transactions with unknown status are excluded from movement totals.")
     if truncated:
         print("WARNING: transaction sample may be incomplete (page limit, API failure or inconsistent rows).", file=sys.stderr)
     if errors:
@@ -967,6 +1039,8 @@ def render_text(
         print("Normal transaction data unavailable.")
     elif truncated:
         print("No usable normal transactions in the incomplete sample.")
+    elif requested_count == 0:
+        print("Normal transaction history not requested.")
     else:
         print("No normal transactions found.")
 
@@ -996,7 +1070,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chain-id",
         type=positive_int,
-        default=env_int("ETHERSCAN_CHAIN_ID", 1),
+        default=os.getenv("ETHERSCAN_CHAIN_ID", "").strip() or "1",
         help="EVM chain ID",
     )
     parser.add_argument("--native-symbol", default=os.getenv("NATIVE_SYMBOL", "ETH"))
@@ -1070,8 +1144,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "balance": lambda: client.balance(address),
             "transactions": lambda: client.transactions(address, args.count),
         }
-        # Etherscan's ethprice endpoint is meaningful for Ethereum. On another chain,
-        # request it only when the user explicitly keeps the default behavior in mind.
+        # Do not present Ethereum's price as the native-token price on other chains.
         if not args.no_price and settings.chain_id == 1:
             tasks["price"] = client.eth_price
         elif not args.no_price:
@@ -1102,8 +1175,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "eth_usd": decimal_or_none(result.get("price", TaskResult()).value),
                 "sample": {
                     "transaction_count": len(views),
+                    "requested_count": args.count,
                     "successful_count": stats["successful"],
                     "failed_count": stats["failed"],
+                    "unknown_count": stats["unknown"],
                     "truncated": client.transactions_truncated,
                     "received_native": decimal_text(stats["received"]),
                     "sent_native": decimal_text(stats["sent"]),
@@ -1115,7 +1190,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "errors": errors,
                 "partial": bool(errors) or client.transactions_truncated,
             }
-            print(json.dumps(document, ensure_ascii=False, indent=2))
+            print(json.dumps(document, ensure_ascii=True, indent=2, allow_nan=False))
         else:
             render_text(
                 address=address,
@@ -1128,12 +1203,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 errors=errors,
                 metrics=metrics,
                 truncated=client.transactions_truncated,
+                requested_count=args.count,
             )
 
         core_ok = (
             result.get("balance", TaskResult(error="missing")).ok
             and result.get("transactions", TaskResult(error="missing")).ok
             and client.transactions_error is None
+            and not client.transactions_truncated
         )
         return 0 if core_ok else 2
 
